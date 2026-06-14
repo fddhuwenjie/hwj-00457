@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from xml.dom import minidom
 from pathlib import Path
 from datetime import datetime
+from statistics import mean
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -18,6 +19,7 @@ except ImportError:
 
 CONFIG_FILE = ".labelrc"
 ANNOTATION_EXT = ".json"
+HISTORY_DIR = ".history"
 
 ASCII_RAMP = " .:-=+*#%@"
 
@@ -48,10 +50,80 @@ def load_annotations(annotation_path):
     return {"image": "", "width": 0, "height": 0, "boxes": []}
 
 
-def save_annotations(annotation_path, data):
+def save_annotations(annotation_path, data, action=None, details=None):
     os.makedirs(os.path.dirname(annotation_path) or ".", exist_ok=True)
+    if action is not None:
+        save_history(annotation_path, data, action, details)
     with open(annotation_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def box_iou(box1, box2):
+    x1 = max(box1["x1"], box2["x1"])
+    y1 = max(box1["y1"], box2["y1"])
+    x2 = min(box1["x2"], box2["x2"])
+    y2 = min(box1["y2"], box2["y2"])
+    if x1 >= x2 or y1 >= y2:
+        return 0.0
+    inter = (x2 - x1) * (y2 - y1)
+    area1 = (box1["x2"] - box1["x1"]) * (box1["y2"] - box1["y1"])
+    area2 = (box2["x2"] - box2["x1"]) * (box2["y2"] - box2["y1"])
+    union = area1 + area2 - inter
+    return inter / union if union > 0 else 0.0
+
+
+def box_overlap_ratio(box1, box2):
+    x1 = max(box1["x1"], box2["x1"])
+    y1 = max(box1["y1"], box2["y1"])
+    x2 = min(box1["x2"], box2["x2"])
+    y2 = min(box1["y2"], box2["y2"])
+    if x1 >= x2 or y1 >= y2:
+        return 0.0, 0.0
+    inter = (x2 - x1) * (y2 - y1)
+    area1 = (box1["x2"] - box1["x1"]) * (box1["y2"] - box1["y1"])
+    area2 = (box2["x2"] - box2["x1"]) * (box2["y2"] - box2["y1"])
+    return inter / area1 if area1 > 0 else 0.0, inter / area2 if area2 > 0 else 0.0
+
+
+def box_area(box):
+    return (box["x2"] - box["x1"]) * (box["y2"] - box["y1"])
+
+
+def save_history(annotation_path, data, action, details=None):
+    ann_dir = os.path.dirname(annotation_path) or "."
+    history_dir = os.path.join(ann_dir, HISTORY_DIR)
+    os.makedirs(history_dir, exist_ok=True)
+    base = Path(annotation_path).stem
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    history_file = os.path.join(history_dir, f"{base}_{timestamp}.json")
+    snapshot = json.loads(json.dumps(data))
+    record = {
+        "timestamp": datetime.now().isoformat(),
+        "action": action,
+        "details": details or {},
+        "snapshot": snapshot,
+    }
+    with open(history_file, "w", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False, indent=2)
+    return history_file
+
+
+def get_history_files(annotation_path):
+    ann_dir = os.path.dirname(annotation_path) or "."
+    history_dir = os.path.join(ann_dir, HISTORY_DIR)
+    base = Path(annotation_path).stem
+    if not os.path.isdir(history_dir):
+        return []
+    files = []
+    for f in sorted(os.listdir(history_dir), reverse=True):
+        if f.startswith(base + "_") and f.endswith(".json"):
+            files.append(os.path.join(history_dir, f))
+    return files
+
+
+def load_history_record(history_path):
+    with open(history_path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def get_image_files(img_dir):
@@ -149,7 +221,7 @@ def cmd_add(args):
         ann = load_annotations(ann_path)
     else:
         ann = {"image": image_name, "width": w, "height": h, "boxes": []}
-        save_annotations(ann_path, ann)
+        save_annotations(ann_path, ann, action="create", details={"image": image_name})
         print(f"已创建标注文件: {ann_path}")
 
     print(f"图片: {image_name} ({w}x{h})")
@@ -201,7 +273,7 @@ def cmd_add_box(args):
         "lang": lang,
     }
     ann["boxes"].append(box)
-    save_annotations(ann_path, ann)
+    save_annotations(ann_path, ann, action="add_box", details={"box_id": box_id, "coords": [x1, y1, x2, y2], "text": text})
     print(f"已添加标注 #{box_id}: ({x1},{y1})-({x2},{y2}) \"{text}\" [{lang}]")
 
 
@@ -246,7 +318,7 @@ def cmd_modify_box(args):
             sys.exit(1)
         box["lang"] = args.lang
 
-    save_annotations(ann_path, ann)
+    save_annotations(ann_path, ann, action="modify_box", details={"box_id": box_id, "coords": [box["x1"], box["y1"], box["x2"], box["y2"]], "text": box["text"]})
     print(f"已修改标注 #{box_id}: ({box['x1']},{box['y1']})-({box['x2']},{box['y2']}) \"{box['text']}\" [{box['lang']}]")
 
 
@@ -262,13 +334,18 @@ def cmd_delete_box(args):
 
     ann = load_annotations(ann_path)
     box_id = args.box_id
+    deleted_box = None
+    for b in ann["boxes"]:
+        if b["id"] == box_id:
+            deleted_box = dict(b)
+            break
     original_len = len(ann["boxes"])
     ann["boxes"] = [b for b in ann["boxes"] if b["id"] != box_id]
     if len(ann["boxes"]) == original_len:
         print(f"标注 #{box_id} 不存在")
         sys.exit(1)
 
-    save_annotations(ann_path, ann)
+    save_annotations(ann_path, ann, action="delete_box", details={"box_id": box_id, "deleted": deleted_box})
     print(f"已删除标注 #{box_id}")
 
 
@@ -516,7 +593,7 @@ def cmd_auto_grid(args):
             ann["boxes"].append(box)
             added += 1
 
-    save_annotations(ann_path, ann)
+    save_annotations(ann_path, ann, action="auto_grid", details={"rows": rows, "cols": cols, "added": added})
     print(f"已添加 {added} 个网格区域 ({rows}x{cols}) 到 {image_name}")
 
 
@@ -559,7 +636,7 @@ def cmd_copy_box(args):
         dst_ann["boxes"].append(new_box)
         added += 1
 
-    save_annotations(dst_ann_path, dst_ann)
+    save_annotations(dst_ann_path, dst_ann, action="copy_box", details={"source": src_name, "dest": dst_name, "added": added})
     print(f"已复制 {added} 个标注从 {src_name} 到 {dst_name}")
 
 
@@ -680,6 +757,805 @@ def cmd_progress(args):
     filled = int(bar_len * pct / 100)
     bar = "█" * filled + "░" * (bar_len - filled)
     print(f"进度: [{bar}] {pct:.0f}% ({done}/{total})")
+
+
+def cmd_suggest(args):
+    config = load_config()
+    img_dir = config["image_dir"]
+    ann_dir = config["annotation_dir"]
+    image_name = args.image
+    img_path = os.path.join(img_dir, image_name)
+
+    if not os.path.exists(img_path):
+        print(f"图片不存在: {img_path}")
+        sys.exit(1)
+
+    img = Image.open(img_path)
+    target_w, target_h = img.size
+
+    ref_images = []
+    if args.reference:
+        for ref in args.reference:
+            ref_path = os.path.join(ann_dir, Path(ref).stem + ANNOTATION_EXT)
+            if os.path.exists(ref_path):
+                ref_images.append(load_annotations(ref_path))
+            else:
+                print(f"参考标注不存在: {ref_path}")
+    else:
+        prefix = Path(image_name).stem.split("_")[0] if "_" in Path(image_name).stem else ""
+        for ann_file in sorted(os.listdir(ann_dir)):
+            if not ann_file.endswith(ANNOTATION_EXT):
+                continue
+            if Path(ann_file).stem == Path(image_name).stem:
+                continue
+            ref_ann = load_annotations(os.path.join(ann_dir, ann_file))
+            if not ref_ann["boxes"]:
+                continue
+            if prefix and not Path(ann_file).stem.startswith(prefix):
+                if ref_ann["width"] != target_w or ref_ann["height"] != target_h:
+                    continue
+            ref_images.append(ref_ann)
+
+    if not ref_images:
+        print("没有找到可用的参考标注")
+        sys.exit(1)
+
+    print(f"使用 {len(ref_images)} 张参考标注进行模板学习...")
+
+    template_boxes = []
+    for ref in ref_images:
+        if ref["width"] == 0 or ref["height"] == 0:
+            continue
+        scale_x = target_w / ref["width"]
+        scale_y = target_h / ref["height"]
+        for box in ref["boxes"]:
+            template_boxes.append({
+                "rx1": box["x1"] / ref["width"],
+                "ry1": box["y1"] / ref["height"],
+                "rx2": box["x2"] / ref["width"],
+                "ry2": box["y2"] / ref["height"],
+                "lang": box["lang"],
+                "text_hint": box["text"],
+            })
+
+    if not template_boxes:
+        print("模板为空，无法生成建议")
+        sys.exit(1)
+
+    n = len(ref_images)
+    avg_boxes = []
+    per_cluster = len(template_boxes) // n if n > 0 else len(template_boxes)
+    cluster_size = per_cluster if per_cluster > 0 else len(template_boxes)
+
+    positions = list(zip(*[
+        (t["rx1"], t["ry1"], t["rx2"], t["ry2"]) for t in template_boxes
+    ]))
+    if not positions:
+        print("无有效模板数据")
+        sys.exit(1)
+
+    box_order = sorted(range(len(template_boxes)), key=lambda i: (template_boxes[i]["ry1"], template_boxes[i]["rx1"]))
+    grouped = []
+    seen = set()
+    for idx in box_order:
+        if idx in seen:
+            continue
+        t = template_boxes[idx]
+        cluster = [t]
+        seen.add(idx)
+        for jdx in box_order:
+            if jdx in seen or jdx == idx:
+                continue
+            u = template_boxes[jdx]
+            dist = abs(t["rx1"] - u["rx1"]) + abs(t["ry1"] - u["ry1"]) + abs(t["rx2"] - u["rx2"]) + abs(t["ry2"] - u["ry2"])
+            if dist < 0.2:
+                cluster.append(u)
+                seen.add(jdx)
+        grouped.append(cluster)
+
+    suggestions = []
+    for cluster in grouped:
+        avg_rx1 = mean(b["rx1"] for b in cluster)
+        avg_ry1 = mean(b["ry1"] for b in cluster)
+        avg_rx2 = mean(b["rx2"] for b in cluster)
+        avg_ry2 = mean(b["ry2"] for b in cluster)
+        langs = {}
+        for b in cluster:
+            langs[b["lang"]] = langs.get(b["lang"], 0) + 1
+        lang = max(langs, key=langs.get) if langs else "zh"
+        hints = [b["text_hint"] for b in cluster if b["text_hint"]]
+        text_hint = hints[0] if hints else ""
+        x1 = max(0, int(avg_rx1 * target_w))
+        y1 = max(0, int(avg_ry1 * target_h))
+        x2 = min(target_w, int(avg_rx2 * target_w))
+        y2 = min(target_h, int(avg_ry2 * target_h))
+        if x2 > x1 and y2 > y1:
+            suggestions.append({
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                "lang": lang,
+                "text_hint": text_hint,
+            })
+
+    if not suggestions:
+        print("未生成有效建议区域")
+        sys.exit(1)
+
+    ann_path = os.path.join(ann_dir, Path(image_name).stem + ANNOTATION_EXT)
+    ann = load_annotations(ann_path) if os.path.exists(ann_path) else {
+        "image": image_name, "width": target_w, "height": target_h, "boxes": []
+    }
+    if ann["width"] == 0:
+        ann["width"] = target_w
+        ann["height"] = target_h
+        ann["image"] = image_name
+
+    existing_ids = set(b["id"] for b in ann["boxes"])
+    next_id = max(existing_ids, default=0) + 1
+
+    print(f"\n为 {image_name} 生成 {len(suggestions)} 个建议区域:")
+    print(f"{'序号':<6} {'坐标':<22} {'语言':<6} {'文本提示'}")
+    print("-" * 70)
+    for i, s in enumerate(suggestions):
+        coord = f"({s['x1']},{s['y1']})-({s['x2']},{s['y2']})"
+        hint = s["text_hint"][:20] if s["text_hint"] else "(无)"
+        print(f"{i+1:<6} {coord:<22} {s['lang']:<6} {hint}")
+
+    if args.accept_all:
+        added = 0
+        for s in suggestions:
+            box = {
+                "id": next_id + added,
+                "x1": s["x1"], "y1": s["y1"], "x2": s["x2"], "y2": s["y2"],
+                "text": s["text_hint"],
+                "lang": s["lang"],
+            }
+            ann["boxes"].append(box)
+            added += 1
+        save_annotations(ann_path, ann, action="suggest_accept_all", details={"added": added})
+        print(f"\n已自动接受全部 {added} 个建议区域")
+        return
+
+    if not args.interactive:
+        print("\n使用 --accept-all 一键接受全部，或使用 --interactive 逐个确认")
+        return
+
+    added = 0
+    for i, s in enumerate(suggestions):
+        coord = f"({s['x1']},{s['y1']})-({s['x2']},{s['y2']})"
+        print(f"\n建议 #{i+1}: {coord} [{s['lang']}] 提示: {s['text_hint'] or '(无)'}")
+        resp = input("确认接受? [y/n/q(全部退出)]: ").strip().lower()
+        if resp == "q":
+            break
+        if resp == "y":
+            text = s["text_hint"]
+            if not text:
+                text_input = input("输入标注文本 (回车留空): ").strip()
+                text = text_input
+            lang_input = input(f"语言标签 [{s['lang']}]: ").strip()
+            lang = lang_input if lang_input in ("zh", "en", "num") else s["lang"]
+            box = {
+                "id": next_id + added,
+                "x1": s["x1"], "y1": s["y1"], "x2": s["x2"], "y2": s["y2"],
+                "text": text,
+                "lang": lang,
+            }
+            ann["boxes"].append(box)
+            added += 1
+            print(f"  -> 已添加 #{box['id']}")
+        else:
+            print("  -> 已跳过")
+
+    if added > 0:
+        save_annotations(ann_path, ann, action="suggest_interactive", details={"added": added, "total": len(suggestions)})
+    print(f"\n完成: 添加了 {added}/{len(suggestions)} 个建议区域")
+
+
+def cmd_merge(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+    image_name = args.image
+    ann_path = os.path.join(ann_dir, Path(image_name).stem + ANNOTATION_EXT)
+
+    if not os.path.exists(ann_path):
+        print(f"标注文件不存在: {ann_path}")
+        sys.exit(1)
+
+    ann = load_annotations(ann_path)
+    boxes = ann["boxes"]
+    if len(boxes) < 2:
+        print("标注区域不足 2 个，无需合并")
+        return
+
+    threshold = args.threshold if args.threshold else 0.5
+    merged = True
+    merge_count = 0
+
+    while merged:
+        merged = False
+        n = len(boxes)
+        for i in range(n):
+            if boxes[i] is None:
+                continue
+            for j in range(i + 1, n):
+                if boxes[j] is None:
+                    continue
+                r1, r2 = box_overlap_ratio(boxes[i], boxes[j])
+                if r1 >= threshold or r2 >= threshold:
+                    b1, b2 = boxes[i], boxes[j]
+                    new_box = {
+                        "id": b1["id"],
+                        "x1": min(b1["x1"], b2["x1"]),
+                        "y1": min(b1["y1"], b2["y1"]),
+                        "x2": max(b1["x2"], b2["x2"]),
+                        "y2": max(b1["y2"], b2["y2"]),
+                        "text": b1["text"] + (" " + b2["text"] if b2["text"] else ""),
+                        "lang": b1["lang"],
+                    }
+                    boxes[i] = new_box
+                    boxes[j] = None
+                    merged = True
+                    merge_count += 1
+                    print(f"合并 #{b1['id']} 和 #{b2['id']} -> 新 #{new_box['id']}: \"{new_box['text']}\"")
+                    break
+            if merged:
+                break
+        boxes = [b for b in boxes if b is not None]
+
+    ann["boxes"] = boxes
+    if merge_count > 0:
+        save_annotations(ann_path, ann, action="merge", details={"merge_count": merge_count, "threshold": threshold})
+        print(f"\n共合并 {merge_count} 对重叠区域，剩余 {len(boxes)} 个区域")
+    else:
+        print(f"没有需要合并的重叠区域 (阈值={threshold})")
+
+
+def cmd_check(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+    issues_all = []
+
+    if not os.path.isdir(ann_dir):
+        print("标注目录不存在")
+        return
+
+    if args.image:
+        image_name = args.image
+        ann_path = os.path.join(ann_dir, Path(image_name).stem + ANNOTATION_EXT)
+        files_to_check = [(image_name, ann_path)]
+        if not os.path.exists(ann_path):
+            print(f"标注文件不存在: {ann_path}")
+            sys.exit(1)
+    else:
+        files_to_check = []
+        for ann_file in sorted(os.listdir(ann_dir)):
+            if not ann_file.endswith(ANNOTATION_EXT):
+                continue
+            ann_path = os.path.join(ann_dir, ann_file)
+            files_to_check.append((ann_file, ann_path))
+
+    total_checked = 0
+
+    for image_name, ann_path in files_to_check:
+        ann = load_annotations(ann_path)
+        img_w = ann["width"]
+        img_h = ann["height"]
+        boxes = ann["boxes"]
+
+        for i, box in enumerate(boxes):
+            total_checked += 1
+            area = box_area(box)
+            if area < 100:
+                issues_all.append({
+                    "image": ann["image"],
+                    "box_id": box["id"],
+                    "type": "too_small",
+                    "msg": f"面积过小: {area} 像素 (< 100)",
+                    "severity": "warning",
+                })
+
+            if box["x1"] < 0 or box["y1"] < 0 or box["x2"] > img_w or box["y2"] > img_h:
+                issues_all.append({
+                    "image": ann["image"],
+                    "box_id": box["id"],
+                    "type": "out_of_bounds",
+                    "msg": f"越界: 坐标 ({box['x1']},{box['y1']})-({box['x2']},{box['y2']}) 超出图片范围 ({img_w}x{img_h})",
+                    "severity": "error",
+                })
+
+            text_len = len(box["text"].strip())
+            if text_len > 0:
+                density = text_len / area if area > 0 else 0
+                if density > 0.5:
+                    issues_all.append({
+                        "image": ann["image"],
+                        "box_id": box["id"],
+                        "type": "density_high",
+                        "msg": f"字密度异常高: {density:.3f} 字/像素 (字数={text_len}, 面积={area})",
+                        "severity": "warning",
+                    })
+                elif density < 0.0001 and text_len > 0:
+                    issues_all.append({
+                        "image": ann["image"],
+                        "box_id": box["id"],
+                        "type": "density_low",
+                        "msg": f"字密度异常低: {density:.5f} 字/像素 (字数={text_len}, 面积={area})",
+                        "severity": "warning",
+                    })
+
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                iou = box_iou(boxes[i], boxes[j])
+                if iou > 0.8:
+                    issues_all.append({
+                        "image": ann["image"],
+                        "box_id": f"{boxes[i]['id']} & {boxes[j]['id']}",
+                        "type": "overlap",
+                        "msg": f"重叠度过高: IoU={iou:.3f} (> 0.8)，可能为重复标记",
+                        "severity": "error",
+                    })
+
+    print(f"检查了 {total_checked} 个区域")
+    if not issues_all:
+        print("未发现标注质量问题 ✓")
+        return
+
+    errors = [i for i in issues_all if i["severity"] == "error"]
+    warnings = [i for i in issues_all if i["severity"] == "warning"]
+    print(f"发现 {len(errors)} 个错误，{len(warnings)} 个警告:")
+    print()
+
+    current_img = None
+    for issue in issues_all:
+        if issue["image"] != current_img:
+            current_img = issue["image"]
+            print(f"[{current_img}]")
+        marker = "✗" if issue["severity"] == "error" else "!"
+        print(f"  {marker} #{issue['box_id']} [{issue['type']}]: {issue['msg']}")
+
+    return issues_all
+
+
+def cmd_fix(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+
+    if not os.path.isdir(ann_dir):
+        print("标注目录不存在")
+        return
+
+    if args.image:
+        image_name = args.image
+        ann_path = os.path.join(ann_dir, Path(image_name).stem + ANNOTATION_EXT)
+        files_to_fix = [(image_name, ann_path)]
+        if not os.path.exists(ann_path):
+            print(f"标注文件不存在: {ann_path}")
+            sys.exit(1)
+    else:
+        files_to_fix = []
+        for ann_file in sorted(os.listdir(ann_dir)):
+            if not ann_file.endswith(ANNOTATION_EXT):
+                continue
+            ann_path = os.path.join(ann_dir, ann_file)
+            files_to_fix.append((ann_file, ann_path))
+
+    total_fixed = 0
+    total_removed = 0
+    total_clipped = 0
+    total_flagged = 0
+
+    for image_name, ann_path in files_to_fix:
+        ann = load_annotations(ann_path)
+        img_w = ann["width"]
+        img_h = ann["height"]
+        boxes = ann["boxes"]
+        changed = False
+
+        to_remove = set()
+        for i, box in enumerate(boxes):
+            area = box_area(box)
+            if area < 100:
+                if args.auto:
+                    to_remove.add(box["id"])
+                    print(f"[{ann['image']}] 删除过小区域 #{box['id']} (面积={area})")
+                    total_removed += 1
+                    changed = True
+                else:
+                    box["_suspect"] = True
+                    print(f"[{ann['image']}] 标记可疑区域 #{box['id']} (面积过小: {area})")
+                    total_flagged += 1
+                    changed = True
+
+            text_len = len(box["text"].strip())
+            if text_len > 0:
+                density = text_len / area if area > 0 else 0
+                if density > 0.5 or (density < 0.0001 and text_len > 0):
+                    if not args.auto:
+                        box["_suspect"] = True
+                        print(f"[{ann['image']}] 标记可疑区域 #{box['id']} (字密度异常: {density:.5f})")
+                        total_flagged += 1
+                        changed = True
+
+            if box["x1"] < 0 or box["y1"] < 0 or box["x2"] > img_w or box["y2"] > img_h:
+                old_coords = (box["x1"], box["y1"], box["x2"], box["y2"])
+                box["x1"] = max(0, box["x1"])
+                box["y1"] = max(0, box["y1"])
+                box["x2"] = min(img_w, box["x2"])
+                box["y2"] = min(img_h, box["y2"])
+                if box["x1"] >= box["x2"] or box["y1"] >= box["y2"]:
+                    to_remove.add(box["id"])
+                    print(f"[{ann['image']}] 删除裁剪后无效的越界区域 #{box['id']}")
+                    total_removed += 1
+                else:
+                    print(f"[{ann['image']}] 裁剪越界区域 #{box['id']}: {old_coords} -> ({box['x1']},{box['y1']})-({box['x2']},{box['y2']})")
+                    total_clipped += 1
+                changed = True
+
+        overlap_remove = set()
+        for i in range(len(boxes)):
+            if boxes[i]["id"] in to_remove or boxes[i]["id"] in overlap_remove:
+                continue
+            for j in range(i + 1, len(boxes)):
+                if boxes[j]["id"] in to_remove or boxes[j]["id"] in overlap_remove:
+                    continue
+                iou = box_iou(boxes[i], boxes[j])
+                if iou > 0.8:
+                    if box_area(boxes[i]) >= box_area(boxes[j]):
+                        overlap_remove.add(boxes[j]["id"])
+                        removed_id = boxes[j]["id"]
+                        kept_id = boxes[i]["id"]
+                    else:
+                        overlap_remove.add(boxes[i]["id"])
+                        removed_id = boxes[i]["id"]
+                        kept_id = boxes[j]["id"]
+                    print(f"[{ann['image']}] 删除重复标记 #{removed_id} (与 #{kept_id} IoU={iou:.3f})")
+                    total_removed += 1
+                    changed = True
+
+        all_remove = to_remove | overlap_remove
+        boxes = [b for b in boxes if b["id"] not in all_remove]
+        ann["boxes"] = boxes
+
+        if changed:
+            save_annotations(ann_path, ann, action="fix", details={
+                "removed": total_removed,
+                "clipped": total_clipped,
+                "flagged": total_flagged,
+            })
+            total_fixed += 1
+
+    print(f"\n修复总结:")
+    print(f"  处理文件:       {total_fixed}")
+    print(f"  删除重复/无效:  {total_removed}")
+    print(f"  裁剪越界区域:   {total_clipped}")
+    print(f"  标记可疑区域:   {total_flagged}")
+
+
+def cmd_history(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+    image_name = args.image
+    ann_path = os.path.join(ann_dir, Path(image_name).stem + ANNOTATION_EXT)
+
+    history_files = get_history_files(ann_path)
+    if not history_files:
+        print("暂无变更历史")
+        return
+
+    limit = args.limit if args.limit else 20
+    history_files = history_files[:limit]
+
+    print(f"{image_name} 的变更历史 (最近 {len(history_files)} 条):")
+    print(f"{'序号':<6} {'时间':<26} {'操作':<18} {'详情'}")
+    print("-" * 80)
+
+    for idx, hf in enumerate(history_files):
+        rec = load_history_record(hf)
+        ts = rec.get("timestamp", "")
+        action = rec.get("action", "unknown")
+        details = rec.get("details", {})
+        detail_str = ", ".join(f"{k}={v}" for k, v in details.items())
+        if len(detail_str) > 40:
+            detail_str = detail_str[:37] + "..."
+        print(f"{idx+1:<6} {ts:<26} {action:<18} {detail_str}")
+
+
+def cmd_undo(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+    image_name = args.image
+    ann_path = os.path.join(ann_dir, Path(image_name).stem + ANNOTATION_EXT)
+
+    if not os.path.exists(ann_path):
+        print(f"标注文件不存在: {ann_path}")
+        sys.exit(1)
+
+    history_files = get_history_files(ann_path)
+    if len(history_files) < 2:
+        print("没有足够的历史记录用于回退")
+        return
+
+    current_record_path = history_files[0]
+    prev_record_path = history_files[1]
+
+    current = load_history_record(current_record_path)
+    prev = load_history_record(prev_record_path)
+
+    print(f"回退: {current.get('action', 'unknown')} -> {prev.get('action', 'unknown')}")
+    print(f"  当前时间: {current.get('timestamp', '')}")
+    print(f"  回退到:   {prev.get('timestamp', '')}")
+    print(f"  当前区域数: {len(current['snapshot']['boxes'])}")
+    print(f"  回退后区域数: {len(prev['snapshot']['boxes'])}")
+
+    if not args.yes:
+        resp = input("确认回退? [y/N]: ").strip().lower()
+        if resp != "y":
+            print("已取消")
+            return
+
+    snapshot = prev["snapshot"]
+    save_annotations(ann_path, snapshot, action="undo", details={"reverted_to": prev.get("timestamp", "")})
+    print("回退成功")
+
+
+def cmd_diff(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+    img1_name = args.image1
+    img2_name = args.image2
+
+    ann1_path = os.path.join(ann_dir, Path(img1_name).stem + ANNOTATION_EXT)
+    ann2_path = os.path.join(ann_dir, Path(img2_name).stem + ANNOTATION_EXT)
+
+    if not os.path.exists(ann1_path):
+        print(f"标注文件不存在: {ann1_path}")
+        sys.exit(1)
+    if not os.path.exists(ann2_path):
+        print(f"标注文件不存在: {ann2_path}")
+        sys.exit(1)
+
+    ann1 = load_annotations(ann1_path)
+    ann2 = load_annotations(ann2_path)
+
+    boxes1 = {b["id"]: b for b in ann1["boxes"]}
+    boxes2 = {b["id"]: b for b in ann2["boxes"]}
+
+    ids1 = set(boxes1.keys())
+    ids2 = set(boxes2.keys())
+
+    added = ids2 - ids1
+    removed = ids1 - ids2
+    common = ids1 & ids2
+
+    modified = []
+    for bid in common:
+        b1 = boxes1[bid]
+        b2 = boxes2[bid]
+        if (b1["x1"] != b2["x1"] or b1["y1"] != b2["y1"] or
+            b1["x2"] != b2["x2"] or b1["y2"] != b2["y2"] or
+            b1["text"] != b2["text"] or b1["lang"] != b2["lang"]):
+            modified.append(bid)
+
+    print(f"对比: {img1_name} -> {img2_name}")
+    print("=" * 60)
+    print(f"原区域数: {len(ids1)}  新区域数: {len(ids2)}")
+    print(f"新增: {len(added)}  删除: {len(removed)}  修改: {len(modified)}")
+    print("=" * 60)
+
+    if added:
+        print("\n[新增区域]")
+        for bid in sorted(added):
+            b = boxes2[bid]
+            print(f"  + #{bid}: ({b['x1']},{b['y1']})-({b['x2']},{b['y2']}) \"{b['text']}\" [{b['lang']}]")
+
+    if removed:
+        print("\n[删除区域]")
+        for bid in sorted(removed):
+            b = boxes1[bid]
+            print(f"  - #{bid}: ({b['x1']},{b['y1']})-({b['x2']},{b['y2']}) \"{b['text']}\" [{b['lang']}]")
+
+    if modified:
+        print("\n[修改区域]")
+        for bid in sorted(modified):
+            b1 = boxes1[bid]
+            b2 = boxes2[bid]
+            print(f"  ~ #{bid}:")
+            changes = []
+            if b1["x1"] != b2["x1"] or b1["y1"] != b2["y1"] or b1["x2"] != b2["x2"] or b1["y2"] != b2["y2"]:
+                changes.append(f"    坐标: ({b1['x1']},{b1['y1']})-({b1['x2']},{b1['y2']}) -> ({b2['x1']},{b2['y1']})-({b2['x2']},{b2['y2']})")
+            if b1["text"] != b2["text"]:
+                changes.append(f"    文本: \"{b1['text']}\" -> \"{b2['text']}\"")
+            if b1["lang"] != b2["lang"]:
+                changes.append(f"    语言: {b1['lang']} -> {b2['lang']}")
+            for c in changes:
+                print(c)
+
+    if not added and not removed and not modified:
+        print("\n两个标注文件完全相同 ✓")
+
+
+def cmd_import(args):
+    config = load_config()
+    ann_dir = config["annotation_dir"]
+    img_dir = config["image_dir"]
+    input_path = args.input
+
+    if not os.path.exists(input_path):
+        print(f"文件不存在: {input_path}")
+        sys.exit(1)
+
+    fmt = args.format
+    if not fmt:
+        ext = Path(input_path).suffix.lower()
+        if ext == ".xml":
+            fmt = "voc"
+        elif ext == ".json":
+            try:
+                with open(input_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if "images" in data and "annotations" in data:
+                    fmt = "coco"
+                else:
+                    fmt = "internal"
+            except Exception:
+                print("无法识别 JSON 文件格式")
+                sys.exit(1)
+        else:
+            print(f"无法从扩展名推断格式，请使用 --format 指定")
+            sys.exit(1)
+
+    imported_count = 0
+
+    if fmt == "internal":
+        with open(input_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "image" in data and "boxes" in data:
+            data_list = [data]
+        elif isinstance(data, list):
+            data_list = data
+        else:
+            print("内部格式 JSON 结构无效")
+            sys.exit(1)
+        for item in data_list:
+            out_path = os.path.join(ann_dir, Path(item.get("image", "imported")).stem + ANNOTATION_EXT)
+            save_annotations(out_path, item, action="import", details={"source": input_path, "format": fmt})
+            print(f"导入: {item.get('image', '(unknown)')} ({len(item.get('boxes', []))} 个区域)")
+            imported_count += 1
+
+    elif fmt == "voc":
+        if os.path.isdir(input_path):
+            xml_files = [os.path.join(input_path, f) for f in os.listdir(input_path) if f.endswith(".xml")]
+        else:
+            xml_files = [input_path]
+
+        lang_map = {}
+        if hasattr(args, "lang_map") and args.lang_map:
+            for pair in args.lang_map:
+                if ":" in pair:
+                    k, v = pair.split(":", 1)
+                    lang_map[k] = v
+
+        for xml_path in xml_files:
+            try:
+                tree = ET.parse(xml_path)
+                root = tree.getroot()
+            except Exception as e:
+                print(f"解析 XML 失败 {xml_path}: {e}")
+                continue
+
+            filename = root.findtext("filename", "")
+            size_el = root.find("size")
+            img_w = int(size_el.findtext("width", "0")) if size_el is not None else 0
+            img_h = int(size_el.findtext("height", "0")) if size_el is not None else 0
+
+            if img_w == 0 and filename:
+                img_candidate = os.path.join(img_dir, filename)
+                if os.path.exists(img_candidate):
+                    try:
+                        with Image.open(img_candidate) as im:
+                            img_w, img_h = im.size
+                    except Exception:
+                        pass
+
+            boxes = []
+            next_id = 1
+            for obj in root.findall("object"):
+                name = obj.findtext("name", "")
+                text = obj.findtext("text", "")
+                bndbox = obj.find("bndbox")
+                if bndbox is None:
+                    continue
+                try:
+                    x1 = int(float(bndbox.findtext("xmin", "0")))
+                    y1 = int(float(bndbox.findtext("ymin", "0")))
+                    x2 = int(float(bndbox.findtext("xmax", "0")))
+                    y2 = int(float(bndbox.findtext("ymax", "0")))
+                except ValueError:
+                    continue
+
+                lang = lang_map.get(name, name) if name else "zh"
+                if lang not in ("zh", "en", "num"):
+                    lang = "zh"
+
+                boxes.append({
+                    "id": next_id,
+                    "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "text": text or name,
+                    "lang": lang,
+                })
+                next_id += 1
+
+            if not filename:
+                filename = Path(xml_path).stem + ".png"
+
+            ann = {
+                "image": filename,
+                "width": img_w,
+                "height": img_h,
+                "boxes": boxes,
+            }
+            out_path = os.path.join(ann_dir, Path(filename).stem + ANNOTATION_EXT)
+            save_annotations(out_path, ann, action="import", details={"source": input_path, "format": fmt})
+            print(f"导入: {filename} ({len(boxes)} 个区域) <- {os.path.basename(xml_path)}")
+            imported_count += 1
+
+    elif fmt == "coco":
+        with open(input_path, "r", encoding="utf-8") as f:
+            coco = json.load(f)
+
+        cat_id_to_lang = {}
+        if "categories" in coco:
+            for cat in coco["categories"]:
+                cname = cat.get("name", "")
+                if cname in ("zh", "en", "num"):
+                    cat_id_to_lang[cat["id"]] = cname
+                else:
+                    cat_id_to_lang[cat["id"]] = "zh"
+
+        image_map = {}
+        for img in coco.get("images", []):
+            image_map[img["id"]] = {
+                "image": img.get("file_name", ""),
+                "width": img.get("width", 0),
+                "height": img.get("height", 0),
+                "boxes": [],
+            }
+
+        next_ids = {img_id: 1 for img_id in image_map}
+        for ann in coco.get("annotations", []):
+            img_id = ann.get("image_id")
+            if img_id not in image_map:
+                continue
+            bbox = ann.get("bbox", [])
+            if len(bbox) != 4:
+                continue
+            x, y, w, h = bbox
+            x1, y1 = int(x), int(y)
+            x2, y2 = int(x + w), int(y + h)
+            text = ann.get("text", "")
+            cat_id = ann.get("category_id", 1)
+            lang = cat_id_to_lang.get(cat_id, "zh")
+
+            image_map[img_id]["boxes"].append({
+                "id": next_ids[img_id],
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                "text": text,
+                "lang": lang,
+            })
+            next_ids[img_id] += 1
+
+        for img_id, ann_data in image_map.items():
+            if not ann_data["boxes"]:
+                continue
+            out_path = os.path.join(ann_dir, Path(ann_data["image"]).stem + ANNOTATION_EXT)
+            save_annotations(out_path, ann_data, action="import", details={"source": input_path, "format": fmt})
+            print(f"导入: {ann_data['image']} ({len(ann_data['boxes'])} 个区域)")
+            imported_count += 1
+
+    else:
+        print(f"不支持的导入格式: {fmt}")
+        sys.exit(1)
+
+    print(f"\n导入完成: {imported_count} 个标注文件")
 
 
 def cmd_show_boxes(args):
@@ -876,6 +1752,16 @@ def main():
   python ocrlabel.py progress
   python ocrlabel.py export --format coco --output export
   python ocrlabel.py generate-samples
+  python ocrlabel.py suggest sample_doc.png --accept-all
+  python ocrlabel.py suggest sample_doc.png --interactive
+  python ocrlabel.py merge sample_doc.png --threshold 0.5
+  python ocrlabel.py check --image sample_doc.png
+  python ocrlabel.py fix --auto
+  python ocrlabel.py history sample_doc.png
+  python ocrlabel.py undo sample_doc.png --yes
+  python ocrlabel.py diff sample_doc.png sample_form.png
+  python ocrlabel.py import annotations.xml --format voc
+  python ocrlabel.py import coco_annotations.json --format coco
         """
     )
     subparsers = parser.add_subparsers(dest="command", help="可用命令")
@@ -940,6 +1826,40 @@ def main():
     p_gen = subparsers.add_parser("generate-samples", help="生成示例图片和标注数据")
     p_gen.add_argument("--project-dir", help="项目目录")
 
+    p_suggest = subparsers.add_parser("suggest", help="基于已有标注模式智能建议标注区域")
+    p_suggest.add_argument("image", help="目标图片文件名")
+    p_suggest.add_argument("--reference", nargs="*", help="参考图片文件名(自动选择同尺寸/同前缀图片)")
+    p_suggest.add_argument("--accept-all", action="store_true", help="一键接受所有建议")
+    p_suggest.add_argument("--interactive", action="store_true", help="逐个交互式确认")
+
+    p_merge = subparsers.add_parser("merge", help="合并重叠度超过阈值的标注框")
+    p_merge.add_argument("image", help="图片文件名")
+    p_merge.add_argument("--threshold", type=float, help="重叠阈值(0-1, 默认 0.5)")
+
+    p_check = subparsers.add_parser("check", help="检查标注质量(重叠/过小/密度/越界)")
+    p_check.add_argument("--image", help="指定单张图片检查(默认检查全部)")
+
+    p_fix = subparsers.add_parser("fix", help="自动修复标注质量问题")
+    p_fix.add_argument("--image", help="指定单张图片修复(默认修复全部)")
+    p_fix.add_argument("--auto", action="store_true", help="自动删除可疑区域(否则仅标记)")
+
+    p_history = subparsers.add_parser("history", help="查看标注变更历史")
+    p_history.add_argument("image", help="图片文件名")
+    p_history.add_argument("--limit", type=int, help="显示最近 N 条(默认 20)")
+
+    p_undo = subparsers.add_parser("undo", help="回退最近一次标注操作")
+    p_undo.add_argument("image", help="图片文件名")
+    p_undo.add_argument("--yes", action="store_true", help="无需确认直接回退")
+
+    p_diff = subparsers.add_parser("diff", help="对比两个标注文件的差异")
+    p_diff.add_argument("image1", help="第一个图片文件名")
+    p_diff.add_argument("image2", help="第二个图片文件名")
+
+    p_import = subparsers.add_parser("import", help="从外部标注文件导入(VOC XML / COCO JSON)")
+    p_import.add_argument("input", help="输入文件或目录路径")
+    p_import.add_argument("--format", choices=["voc", "coco", "internal"], help="输入格式(自动检测)")
+    p_import.add_argument("--lang-map", nargs="*", help="VOC 类别名映射, 格式: 原名:zh 原名:en")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -962,6 +1882,14 @@ def main():
         "progress": cmd_progress,
         "export": cmd_export,
         "generate-samples": generate_samples,
+        "suggest": cmd_suggest,
+        "merge": cmd_merge,
+        "check": cmd_check,
+        "fix": cmd_fix,
+        "history": cmd_history,
+        "undo": cmd_undo,
+        "diff": cmd_diff,
+        "import": cmd_import,
     }
 
     cmd_func = commands.get(args.command)

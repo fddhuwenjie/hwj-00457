@@ -1,0 +1,60 @@
+{
+  "timestamp": "2026-06-14T10:34:14.986056",
+  "action": "import",
+  "details": {
+    "source": "/tmp/coco_test/coco_annotations.json",
+    "format": "coco"
+  },
+  "snapshot": {
+    "image": "sample_receipt.png",
+    "width": 300,
+    "height": 400,
+    "boxes": [
+      {
+        "id": 1,
+        "x1": 20,
+        "y1": 20,
+        "x2": 280,
+        "y2": 50,
+        "text": "购物小票",
+        "lang": "zh"
+      },
+      {
+        "id": 2,
+        "x1": 20,
+        "y1": 80,
+        "x2": 200,
+        "y2": 105,
+        "text": "Apple",
+        "lang": "en"
+      },
+      {
+        "id": 3,
+        "x1": 20,
+        "y1": 120,
+        "x2": 180,
+        "y2": 145,
+        "text": "Banana",
+        "lang": "en"
+      },
+      {
+        "id": 4,
+        "x1": 20,
+        "y1": 160,
+        "x2": 220,
+        "y2": 185,
+        "text": "12.50",
+        "lang": "num"
+      },
+      {
+        "id": 5,
+        "x1": 20,
+        "y1": 220,
+        "x2": 260,
+        "y2": 250,
+        "text": "合计: 12.50",
+        "lang": "zh"
+      }
+    ]
+  }
+}
