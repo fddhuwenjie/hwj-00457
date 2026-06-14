@@ -1,0 +1,9 @@
+{
+  "version": "1.0",
+  "created": "2026-06-14T08:51:59.461246",
+  "default_lang": "zh",
+  "image_dir": "images",
+  "annotation_dir": "annotations",
+  "export_format": "coco",
+  "project_dir": "/Users/huwenjie/项目/胡文杰题目汇总/项目/hwj-00457"
+}
